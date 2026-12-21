@@ -131,6 +131,23 @@ Then open:
    - `pm2 start server.js --name cmt-students`
 5. Configure reverse proxy (Nginx/Apache) to route traffic.
 
+## 13) Render Deployment (Important for Data Persistence)
+By default, Render Web Services use an ephemeral filesystem, so SQLite data and uploads are lost on redeploy/restart unless you use a Persistent Disk.
+
+1. In Render, open your Web Service.
+2. Add a Persistent Disk and mount it to `/var/data`.
+3. Add environment variable:
+   - `DATA_DIR=/var/data`
+   - Optional explicit DB path: `DB_PATH=/var/data/database.sqlite`
+4. Redeploy once.
+
+With this setup, these paths stay persistent:
+- SQLite DB: `/var/data/database.sqlite`
+- Videos: `/var/data/uploads/videos`
+- Payment screenshots: `/var/data/uploads/payments`
+
+If you need stronger scalability, migrate to Render PostgreSQL and move from SQLite to Postgres.
+
 ## Important Security Notes
 - Use HTTPS in production.
 - Set a strong `SESSION_SECRET`.

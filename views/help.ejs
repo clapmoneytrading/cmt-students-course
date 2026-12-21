@@ -37,7 +37,13 @@
           <div class="alert"><%= helpError %></div>
         <% } %>
         <% if (helpSuccess) { %>
-          <div class="success"><%= helpSuccess %></div>
+          <div class="alert success"><%= helpSuccess %></div>
+        <% } %>
+
+        <% if (typeof supportWhatsapp !== 'undefined' && supportWhatsapp) { %>
+          <p style="margin: 0 0 12px;">
+            <a href="https://wa.me/<%= supportWhatsapp %>" target="_blank" rel="noopener" class="btn-link ghost">Quick WhatsApp Support</a>
+          </p>
         <% } %>
 
         <form method="post" action="/help-requests" class="form-grid module-form">

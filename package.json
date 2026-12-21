@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "test": "node tests/smoke.test.js"
+    "test": "node tests/smoke.test.js",
+    "test:full": "node tests/comprehensive.test.js"
   },
   "dependencies": {
     "@capacitor/android": "^8.3.4",

@@ -36,7 +36,10 @@
           <input type="email" name="email" required />
 
           <label>Password</label>
-          <input type="password" name="password" required />
+          <div class="password-field">
+            <input type="password" name="password" id="loginPassword" required />
+            <button type="button" class="toggle-pwd-btn" data-toggle-pwd="loginPassword">Show</button>
+          </div>
 
           <button type="submit">Login</button>
         </form>
@@ -45,5 +48,16 @@
         <p class="helper"><a href="/forgot-password">Forgot password?</a></p>
       </section>
     </main>
+    <script>
+      document.querySelectorAll("[data-toggle-pwd]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          const input = document.getElementById(btn.getAttribute("data-toggle-pwd"));
+          if (!input) return;
+          const isPwd = input.type === "password";
+          input.type = isPwd ? "text" : "password";
+          btn.textContent = isPwd ? "Hide" : "Show";
+        });
+      });
+    </script>
   </body>
 </html>

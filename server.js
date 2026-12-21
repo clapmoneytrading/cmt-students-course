@@ -7,7 +7,7 @@ const os = require("os");
 const crypto = require("crypto");
 const session = require("express-session");
 const bcrypt = require("bcryptjs");
-const Database = require("better-sqlite3");
+const Database = require("./db-compat");
 const multer = require("multer");
 const nodemailer = require("nodemailer");
 const PDFDocument = require("pdfkit");
@@ -42,11 +42,72 @@ const PAYMENT_NAME = process.env.PAYMENT_NAME || "Clap Money Trading";
 const PAYMENT_QR_IMAGE = process.env.PAYMENT_QR_IMAGE || "/qr-payment.png";
 const BASE_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
 const MAX_ACTIVE_SESSIONS = Math.max(1, Number(process.env.MAX_ACTIVE_SESSIONS || 1));
+const SESSION_MAX_AGE_HOURS = Math.max(1, Number(process.env.SESSION_MAX_AGE_HOURS || 12));
 const COURSE_PRICE = Math.max(0, Number(process.env.COURSE_PRICE || 0));
 const SUPPORT_WHATSAPP = process.env.SUPPORT_WHATSAPP || "919999999999";
 const OTP_EXPIRY_MINUTES = Math.max(5, Number(process.env.OTP_EXPIRY_MINUTES || 30));
 const WHATSAPP_GROUP_FREE_URL = process.env.WHATSAPP_GROUP_FREE_URL || "";
 const WHATSAPP_GROUP_PAID_URL = process.env.WHATSAPP_GROUP_PAID_URL || "";
+
+function parseSqliteUtc(value) {
+  if (!value) return new Date(0);
+  if (value instanceof Date) return value;
+  const str = String(value).trim();
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(str)) {
+    return new Date(`${str.replace(" ", "T")}Z`);
+  }
+  return new Date(str);
+}
+
+function toSqliteUtc(date) {
+  const d = date instanceof Date ? date : new Date(date);
+  return d.toISOString().slice(0, 19).replace("T", " ");
+}
+
+function safeUnlink(filePath) {
+  if (!filePath || typeof filePath !== "string") return;
+  try {
+    if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+      fs.unlinkSync(filePath);
+    }
+  } catch (_) {
+    // Best-effort cleanup.
+  }
+}
+
+function isSafeExternalUrl(urlStr) {
+  try {
+    const parsed = new URL(urlStr);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (!host) return false;
+    if (
+      host === "localhost" ||
+      host === "0.0.0.0" ||
+      host === "::1" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local")
+    ) {
+      return false;
+    }
+    if (/^127\./.test(host) || /^10\./.test(host) || /^169\.254\./.test(host) || /^192\.168\./.test(host)) {
+      return false;
+    }
+    const m172 = host.match(/^172\.(\d{1,3})\./);
+    if (m172) {
+      const second = Number(m172[1]);
+      if (second >= 16 && second <= 31) return false;
+    }
+    if (/^fe80:/i.test(host) || /^fc00:/i.test(host) || /^fd[0-9a-f]{2}:/i.test(host)) {
+      return false;
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
 
 const FREE_TOPICS = [
   {
@@ -73,7 +134,13 @@ const FREE_TOPICS = [
 ];
 
 const rootDir = __dirname;
-const fallbackDbPath = path.join(rootDir, "database.sqlite");
+const defaultDataDir = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : process.env.RENDER_DISK_PATH
+    ? path.resolve(process.env.RENDER_DISK_PATH)
+    : rootDir;
+
+const fallbackDbPath = path.join(defaultDataDir, "database.sqlite");
 const configuredDbPath = process.env.DB_PATH
   ? path.resolve(process.env.DB_PATH)
   : fallbackDbPath;
@@ -90,8 +157,9 @@ try {
     throw e;
   }
 }
-const uploadDir = path.join(rootDir, "uploads", "videos");
-const paymentProofDir = path.join(rootDir, "uploads", "payments");
+const uploadRootDir = path.join(defaultDataDir, "uploads");
+const uploadDir = path.join(uploadRootDir, "videos");
+const paymentProofDir = path.join(uploadRootDir, "payments");
 
 function resolveWritableDir(candidates) {
   for (const candidate of candidates) {
@@ -112,14 +180,14 @@ function resolveWritableDir(candidates) {
 const backupTempDir = resolveWritableDir([
   process.env.BACKUP_TEMP_DIR ? path.resolve(process.env.BACKUP_TEMP_DIR) : "",
   path.join(path.dirname(dbPath), "tmp"),
-  path.join(rootDir, "uploads", "tmp"),
+  path.join(uploadRootDir, "tmp"),
   path.join(os.tmpdir(), "cmt-backups")
 ]);
 
 const rollbackSnapshotDir = resolveWritableDir([
   process.env.BACKUP_ROLLBACK_DIR ? path.resolve(process.env.BACKUP_ROLLBACK_DIR) : "",
   path.join(path.dirname(dbPath), "rollback"),
-  path.join(rootDir, "uploads", "rollback"),
+  path.join(uploadRootDir, "rollback"),
   path.join(os.tmpdir(), "cmt-rollback")
 ]);
 const REQUIRED_BACKUP_TABLES = ["users", "videos", "modules", "payment_requests", "posts", "help_requests"];
@@ -497,13 +565,31 @@ function ensureAdmin() {
 }
 
 initDatabase();
+db.pragma("foreign_keys = ON");
 ensureAdmin();
 
 app.set("view engine", "ejs");
 app.set("views", path.join(rootDir, "views"));
 
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("X-Frame-Options", "SAMEORIGIN");
+  next();
+});
+
 app.use(express.urlencoded({ extended: false }));
-app.use(express.static(path.join(rootDir, "public")));
+app.use(express.json());
+app.use(express.static(path.join(rootDir, "public"), { index: false, maxAge: "1d" }));
+
+app.get("/health", (req, res) => {
+  try {
+    const row = db.prepare("SELECT 1 AS ok").get();
+    return res.json({ ok: !!(row && row.ok === 1), db: "ok" });
+  } catch (err) {
+    return res.status(500).json({ ok: false, db: "error", error: err.message || "DB error" });
+  }
+});
 
 app.use(
   session({
@@ -516,7 +602,7 @@ app.use(
       httpOnly: true,
       sameSite: "lax",
       secure: process.env.NODE_ENV === "production",
-      maxAge: 1800000  // 30 minutes session timeout
+      maxAge: SESSION_MAX_AGE_HOURS * 60 * 60 * 1000
     }
   })
 );
@@ -584,12 +670,15 @@ const uploadBackupDb = multer({
 });
 
 function requireAuth(req, res, next) {
-  if (!req.session.user) {
-    return res.redirect("/login");
-  }
+  const isApi = req.path.startsWith("/api/") || isAjaxRequest(req);
 
-  if (!req.session.sessionToken) {
-    req.session.destroy(() => {});
+  if (!req.session.user || !req.session.sessionToken) {
+    if (req.session.user && !req.session.sessionToken) {
+      req.session.destroy(() => {});
+    }
+    if (isApi) {
+      return res.status(401).json({ error: "Session expired. Please login again." });
+    }
     return res.redirect("/login");
   }
 
@@ -599,17 +688,14 @@ function requireAuth(req, res, next) {
 
   if (!active) {
     req.session.destroy(() => {});
+    if (isApi) {
+      return res.status(401).json({ error: "Session expired. Please login again." });
+    }
     return res.redirect("/login");
   }
 
-  const lastSeenMs = active.last_seen_at ? new Date(active.last_seen_at).getTime() : 0;
-  const refreshWindowMs = 10 * 60 * 1000;
-  if (!lastSeenMs || (Date.now() - lastSeenMs) >= refreshWindowMs) {
-    const newSessionToken = makeToken();
-    db.prepare("UPDATE active_sessions SET session_token = ?, last_seen_at = CURRENT_TIMESTAMP WHERE id = ?")
-      .run(newSessionToken, active.id);
-    req.session.sessionToken = newSessionToken;
-  } else {
+  const lastSeenMs = active.last_seen_at ? parseSqliteUtc(active.last_seen_at).getTime() : 0;
+  if (!lastSeenMs || (Date.now() - lastSeenMs) >= 60 * 1000) {
     db.prepare("UPDATE active_sessions SET last_seen_at = CURRENT_TIMESTAMP WHERE id = ?").run(active.id);
   }
 
@@ -705,10 +791,11 @@ function getExternalVideoUrl(urlRaw) {
   try {
     const normalized = /^https?:\/\//i.test(value) ? value : `https://${value}`;
     const url = new URL(normalized);
-    if (url.protocol !== "http:" && url.protocol !== "https:") {
+    const result = url.toString();
+    if (!isSafeExternalUrl(result)) {
       return null;
     }
-    return url.toString();
+    return result;
   } catch (e) {
     return null;
   }
@@ -896,8 +983,8 @@ function validatePasswordStrength(password) {
   if (!/[0-9]/.test(password)) {
     errors.push("Password must contain at least one number.");
   }
-  if (!/[!@#$%^&*]/.test(password)) {
-    errors.push("Password must contain at least one symbol (!@#$%^&*).");
+  if (!/[^A-Za-z0-9\s]/.test(password)) {
+    errors.push("Password must contain at least one special character (e.g. !@#$%^&*._-).");
   }
   return { isValid: errors.length === 0, errors };
 }
@@ -937,7 +1024,7 @@ function logLoginAttempt(email, success, ipAddress, userAgent) {
 }
 
 function getRecentFailedAttempts(email, minutesBack = 15) {
-  const timestamp = new Date(Date.now() - minutesBack * 60 * 1000).toISOString();
+  const timestamp = toSqliteUtc(new Date(Date.now() - minutesBack * 60 * 1000));
   return db
     .prepare("SELECT COUNT(*) as count FROM login_attempts WHERE email = ? AND success = 0 AND created_at > ?")
     .get(email, timestamp).count;
@@ -988,8 +1075,11 @@ function logAuditAction(adminUserId, action, entityType, entityId, oldValues = {
 }
 
 function csvEscape(v) {
-  const s = v === null || v === undefined ? "" : String(v);
-  if (/[",\n]/.test(s)) {
+  let s = v === null || v === undefined ? "" : String(v);
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
+  if (/[",\n\r]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;
@@ -1288,33 +1378,33 @@ function getStudentProgressRows(filters = {}) {
   const students = db.prepare(studentSql).all(...studentParams);
 
   return students.map((student) => {
+    const isPaid = student.has_paid_access ? 1 : 0;
     const moduleCondition = moduleFilter === null
       ? ""
       : moduleFilter === 0
         ? " AND v.module_id IS NULL"
         : " AND v.module_id = ?";
 
-    const countParams = moduleFilter === null
-      ? [student.has_paid_access ? 1 : 0, student.has_paid_access ? 1 : 0]
-      : moduleFilter === 0
-        ? [student.has_paid_access ? 1 : 0, student.has_paid_access ? 1 : 0]
-        : [student.has_paid_access ? 1 : 0, student.has_paid_access ? 1 : 0, moduleFilter];
+    const accessWhere =
+      "((m.id IS NULL OR m.access_type = 'free' OR ? = 1 OR EXISTS (SELECT 1 FROM user_module_access uma WHERE uma.user_id = ? AND uma.module_id = v.module_id)) " +
+      "AND (v.access_type = 'free' OR ? = 1 OR (v.module_id IS NOT NULL AND EXISTS (SELECT 1 FROM user_module_access uma WHERE uma.user_id = ? AND uma.module_id = v.module_id))))";
 
-    const completedParams = moduleFilter === null
-      ? [student.id, student.has_paid_access ? 1 : 0, student.has_paid_access ? 1 : 0]
-      : moduleFilter === 0
-        ? [student.id, student.has_paid_access ? 1 : 0, student.has_paid_access ? 1 : 0]
-        : [student.id, student.has_paid_access ? 1 : 0, student.has_paid_access ? 1 : 0, moduleFilter];
+    const countParams = [isPaid, student.id, isPaid, student.id];
+    const completedParams = [student.id, isPaid, student.id, isPaid, student.id];
+    if (moduleFilter !== null && moduleFilter !== 0) {
+      countParams.push(moduleFilter);
+      completedParams.push(moduleFilter);
+    }
 
     const totalLessons = db
       .prepare(
-        `SELECT COUNT(*) as count FROM videos v LEFT JOIN modules m ON m.id = v.module_id WHERE ((v.access_type = 'free' OR ? = 1) AND (m.id IS NULL OR m.access_type = 'free' OR ? = 1))${moduleCondition}`
+        `SELECT COUNT(*) as count FROM videos v LEFT JOIN modules m ON m.id = v.module_id WHERE ${accessWhere}${moduleCondition}`
       )
       .get(...countParams).count;
 
     const completedLessons = db
       .prepare(
-        `SELECT COUNT(*) as count FROM video_progress vp JOIN videos v ON v.id = vp.video_id LEFT JOIN modules m ON m.id = v.module_id WHERE vp.user_id = ? AND vp.completed = 1 AND ((v.access_type = 'free' OR ? = 1) AND (m.id IS NULL OR m.access_type = 'free' OR ? = 1))${moduleCondition}`
+        `SELECT COUNT(*) as count FROM video_progress vp JOIN videos v ON v.id = vp.video_id LEFT JOIN modules m ON m.id = v.module_id WHERE vp.user_id = ? AND vp.completed = 1 AND ${accessWhere}${moduleCondition}`
       )
       .get(...completedParams).count;
 
@@ -1359,7 +1449,8 @@ function buildCourseModules(user, moduleAccessSet = null) {
     price_amount: Number(module.price_amount || 0),
     level: module.level,
     locked: module.access_type === "paid" && !user.has_paid_access && !user.is_admin && !accessSet.has(module.id),
-    lessons: []
+    lessons: [],
+    previewLessons: []
   }));
 
   const bucketById = new Map(moduleBuckets.map((bucket) => [bucket.id, bucket]));
@@ -1371,29 +1462,46 @@ function buildCourseModules(user, moduleAccessSet = null) {
     access_type: "free",
     level: "beginner",
     locked: false,
-    lessons: []
+    lessons: [],
+    previewLessons: []
   };
 
   videos.forEach((video) => {
     const hasModuleAccess = video.module_id && accessSet.has(video.module_id);
     const moduleLocked = video.module_access_type === "paid" && !user.has_paid_access && !user.is_admin && !hasModuleAccess;
     if (moduleLocked) {
+      const bucket = video.module_id ? bucketById.get(video.module_id) : null;
+      if (bucket) {
+        bucket.previewLessons.push({
+          title: video.title,
+          topic: video.topic || "",
+          level: video.level || "beginner",
+          access_type: video.access_type
+        });
+      }
       return;
     }
 
     const canWatchVideo = user.is_admin || user.has_paid_access || hasModuleAccess || video.access_type === "free";
-    if (!canWatchVideo) {
-      return;
-    }
+    const entry = canWatchVideo
+      ? { ...video, locked: false }
+      : {
+          id: video.id,
+          title: video.title,
+          topic: video.topic || "",
+          level: video.level || "beginner",
+          access_type: "paid",
+          locked: true
+        };
 
     if (!video.module_id) {
-      generalBucket.lessons.push(video);
+      generalBucket.lessons.push(entry);
       return;
     }
 
     const bucket = bucketById.get(video.module_id);
     if (bucket) {
-      bucket.lessons.push(video);
+      bucket.lessons.push(entry);
     }
   });
 
@@ -1410,6 +1518,7 @@ function getCompletionSnapshot(user, moduleAccessSet = null) {
   const allVisibleLessons = modules
     .filter((m) => !m.locked)
     .flatMap((m) => m.lessons)
+    .filter((l) => !l.locked)
     .map((l) => l.id);
 
   if (!allVisibleLessons.length) {
@@ -1431,8 +1540,11 @@ function getCompletionSnapshot(user, moduleAccessSet = null) {
 
   const completedSet = new Set(completedRows.map((r) => r.video_id));
   const completedModules = modules
-    .filter((m) => !m.locked && m.lessons.length > 0)
-    .filter((m) => m.lessons.every((l) => completedSet.has(l.id)))
+    .filter((m) => !m.locked)
+    .filter((m) => {
+      const unlocked = m.lessons.filter((l) => !l.locked);
+      return unlocked.length > 0 && unlocked.every((l) => completedSet.has(l.id));
+    })
     .map((m) => ({ id: m.id, title: m.title, level: m.level }));
 
   const completionPercent = Math.round((completedSet.size / allVisibleLessons.length) * 100);
@@ -1545,7 +1657,7 @@ app.get("/register", (req, res) => {
   if (req.session.user) {
     return res.redirect("/dashboard");
   }
-  res.render("register", { error: null });
+  res.render("register", { error: null, formData: {} });
 });
 
 app.post("/register", async (req, res) => {
@@ -1555,18 +1667,19 @@ app.post("/register", async (req, res) => {
   const phoneRaw = (req.body.phone || "").trim();
   const password = req.body.password || "";
   const allowedCountryCodes = new Set(["+91", "+1", "+44", "+61", "+65", "+971"]);
+  const formData = { name, email, country_code: countryCode, phone: phoneRaw };
 
   if (!name || !email || !phoneRaw || !password) {
-    return res.status(400).render("register", { error: "All fields are required." });
+    return res.status(400).render("register", { error: "All fields are required.", formData });
   }
 
   if (!allowedCountryCodes.has(countryCode)) {
-    return res.status(400).render("register", { error: "Please select a valid country code." });
+    return res.status(400).render("register", { error: "Please select a valid country code.", formData });
   }
 
   const phoneDigits = phoneRaw.replace(/\D/g, "");
   if (phoneDigits.length < 7 || phoneDigits.length > 15) {
-    return res.status(400).render("register", { error: "Enter a valid phone number." });
+    return res.status(400).render("register", { error: "Enter a valid phone number.", formData });
   }
 
   const phone = `${countryCode}${phoneDigits}`;
@@ -1574,12 +1687,12 @@ app.post("/register", async (req, res) => {
   // Enhanced password policy validation
   const passwordCheck = validatePasswordStrength(password);
   if (!passwordCheck.isValid) {
-    return res.status(400).render("register", { error: passwordCheck.errors.join(" ") });
+    return res.status(400).render("register", { error: passwordCheck.errors.join(" "), formData });
   }
 
   const exists = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
   if (exists) {
-    return res.status(400).render("register", { error: "Email already registered." });
+    return res.status(400).render("register", { error: "Email already registered.", formData });
   }
 
   const hash = bcrypt.hashSync(password, 10);
@@ -1657,9 +1770,10 @@ app.post("/login", (req, res) => {
       });
     }
     
-    const attemptsRemaining = LOCKOUT_THRESHOLD - failedAttempts - 1;
+    const attemptsRemaining = Math.max(0, LOCKOUT_THRESHOLD - failedAttempts);
+    const attemptWord = attemptsRemaining === 1 ? "attempt" : "attempts";
     return res.status(400).render("login", { 
-      error: `Invalid email or password. ${attemptsRemaining} attempts remaining before account lockout.`,
+      error: `Invalid email or password. ${attemptsRemaining} ${attemptWord} remaining before account lockout.`,
       message: null 
     });
   }
@@ -1845,6 +1959,9 @@ app.post("/logout", requireAuth, (req, res) => {
 
 app.get("/dashboard", requireAuth, (req, res) => {
   refreshSessionUser(req, req.session.user.id);
+  if (!req.session.user) {
+    return res.redirect("/login");
+  }
 
   const user = req.session.user;
   const moduleAccessSet = getUserModuleAccessSet(user.id);
@@ -1855,7 +1972,11 @@ app.get("/dashboard", requireAuth, (req, res) => {
     )
     .all(user.id);
 
-  const visibleLessonIds = modules.flatMap((m) => m.lessons).map((l) => l.id);
+  const visibleLessonIds = modules
+    .filter((m) => !m.locked)
+    .flatMap((m) => m.lessons)
+    .filter((l) => !l.locked)
+    .map((l) => l.id);
   const favorites = visibleLessonIds.length
     ? db
         .prepare(
@@ -1881,7 +2002,9 @@ app.get("/dashboard", requireAuth, (req, res) => {
 
   const progressByVideoId = new Map(progressRows.map((r) => [r.video_id, r]));
   const continueWatching = modules
+    .filter((m) => !m.locked)
     .flatMap((module) => module.lessons)
+    .filter((lesson) => !lesson.locked)
     .map((lesson) => {
       const p = progressByVideoId.get(lesson.id);
       if (!p || p.completed || p.progress_seconds <= 0) {
@@ -1895,13 +2018,14 @@ app.get("/dashboard", requireAuth, (req, res) => {
       };
     })
     .filter(Boolean)
-    .sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at))
+    .sort((a, b) => parseSqliteUtc(b.updated_at) - parseSqliteUtc(a.updated_at))
     .slice(0, 6);
 
   const topicOptions = Array.from(
     new Set(
       modules
         .flatMap((m) => m.lessons)
+        .filter((l) => !l.locked)
         .map((l) => (l.topic || "").trim())
         .filter(Boolean)
     )
@@ -1917,6 +2041,16 @@ app.get("/dashboard", requireAuth, (req, res) => {
     certTokenRow = { token };
   }
 
+  const unlockedPaidModules = db
+    .prepare(
+      "SELECT m.id, m.title FROM user_module_access uma JOIN modules m ON m.id = uma.module_id WHERE uma.user_id = ? AND m.access_type = 'paid' ORDER BY m.sort_order ASC, m.created_at ASC"
+    )
+    .all(user.id);
+
+  const pendingPaymentCount = db
+    .prepare("SELECT COUNT(*) as count FROM payment_requests WHERE user_id = ? AND status = 'pending'")
+    .get(user.id).count;
+
   res.render("dashboard", {
     modules,
     progressByVideo,
@@ -1928,8 +2062,159 @@ app.get("/dashboard", requireAuth, (req, res) => {
     roadmap: ["beginner", "intermediate", "advanced"],
     certificateToken: certTokenRow ? certTokenRow.token : null,
     freeGroupUrl: WHATSAPP_GROUP_FREE_URL,
-    paidGroupUrl: WHATSAPP_GROUP_PAID_URL
+    paidGroupUrl: WHATSAPP_GROUP_PAID_URL,
+    unlockedPaidModules,
+    pendingPaymentCount,
+    supportWhatsapp: SUPPORT_WHATSAPP,
+    coursePrice: COURSE_PRICE
   });
+});
+
+app.get("/profile", requireAuth, (req, res) => {
+  refreshSessionUser(req, req.session.user.id);
+  if (!req.session.user) {
+    return res.redirect("/login");
+  }
+
+  const profile = db
+    .prepare("SELECT id, name, email, phone, is_admin, has_paid_access, created_at FROM users WHERE id = ?")
+    .get(req.session.user.id);
+  const unlockedPaidModules = db
+    .prepare(
+      "SELECT m.id, m.title FROM user_module_access uma JOIN modules m ON m.id = uma.module_id WHERE uma.user_id = ? AND m.access_type = 'paid' ORDER BY m.sort_order ASC, m.created_at ASC"
+    )
+    .all(req.session.user.id);
+  const activeSessionCount = db
+    .prepare("SELECT COUNT(*) as count FROM active_sessions WHERE user_id = ? AND revoked_at IS NULL")
+    .get(req.session.user.id).count;
+
+  const messageMap = {
+    profile_updated: "Profile details updated successfully.",
+    password_updated: "Password changed successfully. Other active sessions have been signed out."
+  };
+
+  return res.render("profile", {
+    profile,
+    unlockedPaidModules,
+    activeSessionCount,
+    maxActiveSessions: MAX_ACTIVE_SESSIONS,
+    error: null,
+    success: messageMap[req.query.message] || null,
+    passwordError: null
+  });
+});
+
+app.post("/profile", requireAuth, (req, res) => {
+  refreshSessionUser(req, req.session.user.id);
+  if (!req.session.user) {
+    return res.redirect("/login");
+  }
+
+  const name = (req.body.name || "").trim();
+  const phone = (req.body.phone || "").trim();
+
+  const renderWithError = (errorMsg) => {
+    const profile = db
+      .prepare("SELECT id, name, email, phone, is_admin, has_paid_access, created_at FROM users WHERE id = ?")
+      .get(req.session.user.id);
+    const unlockedPaidModules = db
+      .prepare(
+        "SELECT m.id, m.title FROM user_module_access uma JOIN modules m ON m.id = uma.module_id WHERE uma.user_id = ? AND m.access_type = 'paid' ORDER BY m.sort_order ASC, m.created_at ASC"
+      )
+      .all(req.session.user.id);
+    const activeSessionCount = db
+      .prepare("SELECT COUNT(*) as count FROM active_sessions WHERE user_id = ? AND revoked_at IS NULL")
+      .get(req.session.user.id).count;
+    return res.status(400).render("profile", {
+      profile: { ...profile, name, phone },
+      unlockedPaidModules,
+      activeSessionCount,
+      maxActiveSessions: MAX_ACTIVE_SESSIONS,
+      error: errorMsg,
+      success: null,
+      passwordError: null
+    });
+  };
+
+  if (!name || name.length < 2) {
+    return renderWithError("Please enter a valid full name (at least 2 characters).");
+  }
+
+  if (phone) {
+    const digits = phone.replace(/\D/g, "");
+    if (digits.length < 7 || digits.length > 15) {
+      return renderWithError("Please enter a valid phone number.");
+    }
+  }
+
+  db.prepare("UPDATE users SET name = ?, phone = ? WHERE id = ?").run(name, phone, req.session.user.id);
+  refreshSessionUser(req, req.session.user.id);
+  logUserActivity(req.session.user.id, "profile_updated", "");
+
+  return res.redirect("/profile?message=profile_updated");
+});
+
+app.post("/profile/password", requireAuth, (req, res) => {
+  refreshSessionUser(req, req.session.user.id);
+  if (!req.session.user) {
+    return res.redirect("/login");
+  }
+
+  const currentPassword = req.body.current_password || "";
+  const newPassword = req.body.new_password || "";
+  const confirmPassword = req.body.confirm_password || "";
+  const userRow = db.prepare("SELECT * FROM users WHERE id = ?").get(req.session.user.id);
+
+  const renderPasswordError = (msg) => {
+    const unlockedPaidModules = db
+      .prepare(
+        "SELECT m.id, m.title FROM user_module_access uma JOIN modules m ON m.id = uma.module_id WHERE uma.user_id = ? AND m.access_type = 'paid' ORDER BY m.sort_order ASC, m.created_at ASC"
+      )
+      .all(req.session.user.id);
+    const activeSessionCount = db
+      .prepare("SELECT COUNT(*) as count FROM active_sessions WHERE user_id = ? AND revoked_at IS NULL")
+      .get(req.session.user.id).count;
+    return res.status(400).render("profile", {
+      profile: userRow,
+      unlockedPaidModules,
+      activeSessionCount,
+      maxActiveSessions: MAX_ACTIVE_SESSIONS,
+      error: null,
+      success: null,
+      passwordError: msg
+    });
+  };
+
+  if (!userRow || !bcrypt.compareSync(currentPassword, userRow.password_hash)) {
+    return renderPasswordError("Current password is incorrect.");
+  }
+
+  if (newPassword !== confirmPassword) {
+    return renderPasswordError("New password and confirmation do not match.");
+  }
+
+  const strength = validatePasswordStrength(newPassword);
+  if (!strength.isValid) {
+    return renderPasswordError(strength.errors.join(" "));
+  }
+
+  if (bcrypt.compareSync(newPassword, userRow.password_hash) || isPasswordHistoryReused(userRow.id, newPassword, 3)) {
+    return renderPasswordError("New password cannot match your current or last 3 passwords.");
+  }
+
+  const newHash = bcrypt.hashSync(newPassword, 10);
+  const currentToken = req.session.sessionToken || "";
+  const tx = db.transaction(() => {
+    db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(newHash, userRow.id);
+    savePasswordToHistory(userRow.id, newHash);
+    db.prepare(
+      "UPDATE active_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ? AND revoked_at IS NULL AND session_token != ?"
+    ).run(userRow.id, currentToken);
+  });
+  tx();
+
+  logUserActivity(userRow.id, "password_changed", "");
+  return res.redirect("/profile?message=password_updated");
 });
 
 app.get(["/posts", "/announcements"], requireAuth, (req, res) => {
@@ -1958,7 +2243,8 @@ app.get("/help", requireAuth, (req, res) => {
   res.render("help", {
     helpRequests,
     helpError: null,
-    helpSuccess: req.query.submitted === "1" ? "Your help request has been sent to admin." : null
+    helpSuccess: req.query.submitted === "1" ? "Your help request has been sent to admin." : null,
+    supportWhatsapp: SUPPORT_WHATSAPP
   });
 });
 
@@ -1978,7 +2264,8 @@ app.post("/help-requests", requireAuth, (req, res) => {
     return res.status(400).render("help", {
       helpRequests,
       helpError: "Help title and message are required.",
-      helpSuccess: null
+      helpSuccess: null,
+      supportWhatsapp: SUPPORT_WHATSAPP
     });
   }
 
@@ -2098,11 +2385,15 @@ app.get("/certificate/view/:token", (req, res) => {
 
 app.post("/api/progress/:videoId", requireAuth, (req, res) => {
   refreshSessionUser(req, req.session.user.id);
+  if (!req.session.user) {
+    return res.status(401).json({ error: "Session expired." });
+  }
 
   const videoId = Number(req.params.videoId);
+  const markComplete = req.body.mark_complete === "1";
   const progressSeconds = Math.max(0, Number(req.body.progress_seconds || 0));
   const durationSeconds = Math.max(0, Number(req.body.duration_seconds || 0));
-  const completed = req.body.completed === "1" ? 1 : 0;
+  const completed = req.body.completed === "1" || markComplete ? 1 : 0;
 
   if (!Number.isInteger(videoId) || videoId <= 0) {
     return res.status(400).json({ error: "Invalid video ID." });
@@ -2126,18 +2417,41 @@ app.post("/api/progress/:videoId", requireAuth, (req, res) => {
   }
 
   const prev = db
-    .prepare("SELECT completed FROM video_progress WHERE user_id = ? AND video_id = ?")
+    .prepare("SELECT progress_seconds, duration_seconds, completed FROM video_progress WHERE user_id = ? AND video_id = ?")
     .get(req.session.user.id, videoId);
 
-  db.prepare(
-    "INSERT INTO video_progress (user_id, video_id, progress_seconds, duration_seconds, completed, updated_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(user_id, video_id) DO UPDATE SET progress_seconds = excluded.progress_seconds, duration_seconds = excluded.duration_seconds, completed = CASE WHEN video_progress.completed = 1 OR excluded.completed = 1 THEN 1 ELSE 0 END, updated_at = CURRENT_TIMESTAMP"
-  ).run(req.session.user.id, videoId, progressSeconds, durationSeconds, completed);
+  if (markComplete) {
+    if (prev) {
+      db.prepare(
+        "UPDATE video_progress SET completed = 1, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND video_id = ?"
+      ).run(req.session.user.id, videoId);
+    } else {
+      db.prepare(
+        "INSERT INTO video_progress (user_id, video_id, progress_seconds, duration_seconds, completed, updated_at) VALUES (?, ?, 0, 0, 1, CURRENT_TIMESTAMP)"
+      ).run(req.session.user.id, videoId);
+    }
+  } else {
+    db.prepare(
+      "INSERT INTO video_progress (user_id, video_id, progress_seconds, duration_seconds, completed, updated_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(user_id, video_id) DO UPDATE SET progress_seconds = excluded.progress_seconds, duration_seconds = excluded.duration_seconds, completed = CASE WHEN video_progress.completed = 1 OR excluded.completed = 1 THEN 1 ELSE 0 END, updated_at = CURRENT_TIMESTAMP"
+    ).run(req.session.user.id, videoId, progressSeconds, durationSeconds, completed);
+  }
 
   if (!prev?.completed && completed === 1) {
     logUserActivity(req.session.user.id, "video_completed", String(videoId));
   }
 
-  return res.json({ ok: true });
+  const snapshot = getCompletionSnapshot(req.session.user, moduleAccessSet);
+  const certificateUnlocked = snapshot.totalLessons > 0 && snapshot.completedLessons === snapshot.totalLessons;
+  if (certificateUnlocked) {
+    const existingCert = db
+      .prepare("SELECT token FROM certificate_tokens WHERE user_id = ? ORDER BY created_at DESC LIMIT 1")
+      .get(req.session.user.id);
+    if (!existingCert) {
+      db.prepare("INSERT INTO certificate_tokens (user_id, token) VALUES (?, ?)").run(req.session.user.id, makeToken());
+    }
+  }
+
+  return res.json({ ok: true, completion: snapshot, certificateUnlocked });
 });
 
 function getPaymentRequestsForUser(userId) {
@@ -2170,7 +2484,7 @@ function getPaymentPageContext(userId, moduleIdRaw) {
       unlocked: moduleAccessSet.has(m.id)
     }));
 
-  const basePrice = module ? Math.max(0, Number(module.price_amount || 0), 1) : COURSE_PRICE;
+  const basePrice = module ? Math.max(0, Number(module.price_amount || 0)) : COURSE_PRICE;
   const targetLabel = module ? `${module.title} Module` : "Full Course Access";
 
   return {
@@ -2183,10 +2497,18 @@ function getPaymentPageContext(userId, moduleIdRaw) {
   };
 }
 
+function buildUpiDeepLink(amount, targetLabel) {
+  if (!PAYMENT_UPI_ID || !Number.isFinite(amount) || amount <= 0) {
+    return "";
+  }
+  return `upi://pay?pa=${encodeURIComponent(PAYMENT_UPI_ID)}&pn=${encodeURIComponent(PAYMENT_NAME)}&am=${amount.toFixed(2)}&cu=INR&tn=${encodeURIComponent(`CMT ${targetLabel}`)}`;
+}
+
 function renderPayPage(req, res, options = {}) {
   const userId = req.session.user.id;
   const context = getPaymentPageContext(userId, options.moduleIdRaw);
   const requests = getPaymentRequestsForUser(userId);
+  const initialUpiLink = buildUpiDeepLink(context.coursePrice, context.targetLabel);
 
   return res.render("pay", {
     error: options.error || null,
@@ -2200,11 +2522,54 @@ function renderPayPage(req, res, options = {}) {
       coursePrice: context.coursePrice,
       targetLabel: context.targetLabel,
       targetModuleId: context.targetModuleId,
-      availablePaidModules: context.availablePaidModules
+      availablePaidModules: context.availablePaidModules,
+      upiDeepLink: initialUpiLink,
+      supportWhatsapp: SUPPORT_WHATSAPP
     },
     promoMessage: options.promoMessage || null
   });
 }
+
+app.get("/api/pay/quote", requireAuth, (req, res) => {
+  refreshSessionUser(req, req.session.user.id);
+  if (!req.session.user) {
+    return res.status(401).json({ error: "Session expired." });
+  }
+
+  const moduleIdRaw = (req.query.module_id || "").trim();
+  const promoCodeInput = (req.query.promo_code || "").trim().toUpperCase();
+  const context = getPaymentPageContext(req.session.user.id, moduleIdRaw);
+
+  if (moduleIdRaw && !context.module) {
+    return res.status(400).json({ error: "Selected paid module is invalid." });
+  }
+
+  const alreadyUnlocked = context.module
+    ? context.moduleAlreadyUnlocked
+    : !!req.session.user.has_paid_access;
+
+  const promo = promoCodeInput ? getValidPromo(promoCodeInput) : null;
+  const discountAmount = promo ? calculateDiscount(context.coursePrice, promo) : 0;
+  const finalAmount = Math.max(0, context.coursePrice - discountAmount);
+  const promoValid = !promoCodeInput || !!promo;
+  const promoMessage = !promoCodeInput
+    ? ""
+    : promo
+      ? `Promo ${promo.code} applied. You save ${discountAmount.toFixed(2)}.`
+      : "Promo code is invalid or expired.";
+
+  return res.json({
+    targetLabel: context.targetLabel,
+    basePrice: context.coursePrice,
+    discountAmount,
+    finalAmount,
+    promoCode: promo ? promo.code : "",
+    promoValid,
+    promoMessage,
+    alreadyUnlocked,
+    upiDeepLink: alreadyUnlocked ? "" : buildUpiDeepLink(finalAmount, context.targetLabel)
+  });
+});
 
 app.get("/pay", requireAuth, (req, res) => {
   refreshSessionUser(req, req.session.user.id);
@@ -2224,9 +2589,11 @@ app.post("/pay", requireAuth, (req, res) => {
   uploadPaymentProof.single("proof")(req, res, (err) => {
     refreshSessionUser(req, req.session.user.id);
     const moduleIdRaw = req.body.module_id || "";
+    const uploadedPath = req.file ? req.file.path : "";
     const context = getPaymentPageContext(req.session.user.id, moduleIdRaw);
 
     if (err) {
+      safeUnlink(uploadedPath);
       return renderPayPage(req, res.status(400), {
         moduleIdRaw,
         error: err.message
@@ -2234,6 +2601,7 @@ app.post("/pay", requireAuth, (req, res) => {
     }
 
     if (moduleIdRaw && !context.module) {
+      safeUnlink(uploadedPath);
       return renderPayPage(req, res.status(400), {
         moduleIdRaw,
         error: "Selected paid module is invalid."
@@ -2241,6 +2609,7 @@ app.post("/pay", requireAuth, (req, res) => {
     }
 
     if (context.module && context.moduleAlreadyUnlocked) {
+      safeUnlink(uploadedPath);
       return renderPayPage(req, res.status(400), {
         moduleIdRaw,
         error: "This module is already unlocked for your account."
@@ -2257,6 +2626,7 @@ app.post("/pay", requireAuth, (req, res) => {
     const expectedAmount = Math.max(0, context.coursePrice - discountAmount);
 
     if (!Number.isFinite(amount) || amount <= 0) {
+      safeUnlink(uploadedPath);
       return renderPayPage(req, res.status(400), {
         moduleIdRaw,
         error: "Enter a valid payment amount."
@@ -2264,6 +2634,7 @@ app.post("/pay", requireAuth, (req, res) => {
     }
 
     if (promoCodeInput && !promo) {
+      safeUnlink(uploadedPath);
       return renderPayPage(req, res.status(400), {
         moduleIdRaw,
         error: "Promo code is invalid or expired."
@@ -2271,6 +2642,7 @@ app.post("/pay", requireAuth, (req, res) => {
     }
 
     if (!transactionRef && !screenshotFilename) {
+      safeUnlink(uploadedPath);
       return renderPayPage(req, res.status(400), {
         moduleIdRaw,
         error: "Add transaction reference or upload screenshot proof."
@@ -2415,7 +2787,25 @@ app.get("/video/:id", requireAuth, (req, res) => {
 
   const externalUrl = (video.external_url || "").trim();
   if (externalUrl) {
+    if (!isSafeExternalUrl(externalUrl)) {
+      return res.status(400).send("External video URL is not allowed.");
+    }
+
+    let currentProxyReq = null;
+    res.on("close", () => {
+      if (currentProxyReq) {
+        currentProxyReq.destroy();
+      }
+    });
+
     const requestExternal = (urlToFetch, redirectCount = 0) => {
+      if (!isSafeExternalUrl(urlToFetch)) {
+        if (!res.headersSent) {
+          return res.status(400).send("Redirect target URL is not allowed.");
+        }
+        return;
+      }
+
       const parsedUrl = new URL(urlToFetch);
       const protocol = parsedUrl.protocol === "https:" ? require("https") : require("http");
       const requestHeaders = {
@@ -2475,9 +2865,10 @@ app.get("/video/:id", requireAuth, (req, res) => {
         proxyRes.pipe(res);
       });
 
+      currentProxyReq = proxyReq;
       proxyReq.on("error", () => {
         if (!res.headersSent) {
-          res.redirect(urlToFetch);
+          res.status(502).send("Unable to stream external video right now.");
         }
       });
     };
@@ -2486,21 +2877,77 @@ app.get("/video/:id", requireAuth, (req, res) => {
     return;
   }
 
-  const filePath = path.join(uploadDir, video.filename);
-  if (!fs.existsSync(filePath)) {
+  const filePath = path.join(uploadDir, video.filename || "");
+  if (!video.filename || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
     return res.status(404).send("Video file missing on server.");
   }
+
+  const stat = fs.statSync(filePath);
+  const fileSize = stat.size;
+  const contentType = video.mime_type || "video/mp4";
 
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
   res.setHeader("Pragma", "no-cache");
   res.setHeader("Expires", "0");
-  res.setHeader("Accept-Ranges", "none");
+  res.setHeader("Accept-Ranges", "bytes");
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self'");
   res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Content-Type", contentType);
 
-  res.type(video.mime_type);
-  res.sendFile(filePath);
+  const rangeHeader = req.headers.range;
+  if (rangeHeader) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
+    if (!match) {
+      res.setHeader("Content-Range", `bytes */${fileSize}`);
+      return res.status(416).end();
+    }
+
+    let start = match[1] ? parseInt(match[1], 10) : NaN;
+    let end = match[2] ? parseInt(match[2], 10) : NaN;
+
+    if (Number.isNaN(start) && !Number.isNaN(end)) {
+      start = Math.max(0, fileSize - end);
+      end = fileSize - 1;
+    } else {
+      if (Number.isNaN(start)) start = 0;
+      if (Number.isNaN(end) || end >= fileSize) end = fileSize - 1;
+    }
+
+    if (start < 0 || start >= fileSize || end < start) {
+      res.setHeader("Content-Range", `bytes */${fileSize}`);
+      return res.status(416).end();
+    }
+
+    const chunkSize = end - start + 1;
+    res.status(206);
+    res.setHeader("Content-Range", `bytes ${start}-${end}/${fileSize}`);
+    res.setHeader("Content-Length", String(chunkSize));
+
+    const stream = fs.createReadStream(filePath, { start, end });
+    res.on("close", () => stream.destroy());
+    stream.on("error", () => {
+      if (!res.headersSent) {
+        res.status(500).end();
+      } else {
+        res.end();
+      }
+    });
+    return stream.pipe(res);
+  }
+
+  res.status(200);
+  res.setHeader("Content-Length", String(fileSize));
+  const stream = fs.createReadStream(filePath);
+  res.on("close", () => stream.destroy());
+  stream.on("error", () => {
+    if (!res.headersSent) {
+      res.status(500).end();
+    } else {
+      res.end();
+    }
+  });
+  return stream.pipe(res);
 });
 
 app.get("/admin", requireAdmin, (req, res) => {
@@ -2508,16 +2955,36 @@ app.get("/admin", requireAdmin, (req, res) => {
     ? req.query.payment_status
     : "all";
 
-  const users = db
+  const moduleAccessRows = db
     .prepare(
-      "SELECT u.id, u.name, u.email, u.phone, u.is_admin, u.has_paid_access, u.created_at, (SELECT MAX(created_at) FROM user_activity_logs l WHERE l.user_id = u.id AND l.event_type = 'login') AS last_login, (SELECT COUNT(*) FROM video_progress vp WHERE vp.user_id = u.id AND vp.completed = 1) AS watched_count FROM users u ORDER BY u.created_at DESC"
+      "SELECT uma.user_id, m.id AS module_id, m.title AS module_title FROM user_module_access uma JOIN modules m ON m.id = uma.module_id ORDER BY m.sort_order ASC, m.created_at ASC"
     )
     .all();
+  const modulesByUser = new Map();
+  moduleAccessRows.forEach((row) => {
+    if (!modulesByUser.has(row.user_id)) {
+      modulesByUser.set(row.user_id, []);
+    }
+    modulesByUser.get(row.user_id).push({ id: row.module_id, title: row.module_title });
+  });
+
+  const now = new Date();
+  const users = db
+    .prepare(
+      "SELECT u.id, u.name, u.email, u.phone, u.is_admin, u.has_paid_access, u.locked_until, u.created_at, (SELECT MAX(created_at) FROM user_activity_logs l WHERE l.user_id = u.id AND l.event_type = 'login') AS last_login, (SELECT COUNT(*) FROM video_progress vp WHERE vp.user_id = u.id AND vp.completed = 1) AS watched_count, (SELECT COUNT(*) FROM active_sessions s WHERE s.user_id = u.id AND s.revoked_at IS NULL) AS active_session_count FROM users u ORDER BY u.created_at DESC"
+    )
+    .all()
+    .map((u) => ({
+      ...u,
+      is_locked: !!(u.locked_until && parseSqliteUtc(u.locked_until) > now),
+      unlocked_modules: modulesByUser.get(u.id) || []
+    }));
 
   const summary = {
     total_students: users.filter((u) => !u.is_admin).length,
     paid_students: users.filter((u) => !u.is_admin && u.has_paid_access).length,
     free_students: users.filter((u) => !u.is_admin && !u.has_paid_access).length,
+    locked_students: users.filter((u) => !u.is_admin && u.is_locked).length,
     pending_payments: 0,
     approved_payments: 0,
     rejected_payments: 0,
@@ -2529,6 +2996,7 @@ app.get("/admin", requireAdmin, (req, res) => {
     .all();
 
   const modules = getModules();
+  const paidModules = modules.filter((m) => m.access_type === "paid");
 
   const payments = db
     .prepare(
@@ -2563,6 +3031,12 @@ app.get("/admin", requireAdmin, (req, res) => {
     )
     .all();
 
+  const auditLogs = db
+    .prepare(
+      "SELECT a.created_at, a.action, a.entity_type, a.entity_id, a.description, u.name AS admin_name, u.email AS admin_email FROM audit_logs a LEFT JOIN users u ON u.id = a.admin_user_id ORDER BY a.created_at DESC LIMIT 30"
+    )
+    .all();
+
   const leads = db
     .prepare("SELECT id, name, email, phone, interest_topic, created_at FROM lead_captures ORDER BY created_at DESC LIMIT 50")
     .all();
@@ -2578,9 +3052,11 @@ app.get("/admin", requireAdmin, (req, res) => {
     videos,
     payments,
     modules,
+    paidModules,
     promoCodes,
     paymentStatus,
     recentActivity,
+    auditLogs,
     leads,
     summary,
     postSummary,
@@ -2848,7 +3324,7 @@ app.post("/admin/users/bulk-access", requireAdmin, (req, res) => {
 app.get(["/admin/export/students.csv", "/learn/admin/export/students.csv"], requireAdmin, (req, res) => {
   const rows = db
     .prepare(
-      "SELECT u.id, u.name, u.email, u.phone, u.has_paid_access, u.created_at, (SELECT MAX(created_at) FROM user_activity_logs l WHERE l.user_id = u.id AND l.event_type = 'login') AS last_login, (SELECT COUNT(*) FROM video_progress vp WHERE vp.user_id = u.id AND vp.completed = 1) AS watched_count FROM users u ORDER BY u.created_at DESC"
+      "SELECT u.id, u.name, u.email, u.phone, u.has_paid_access, u.created_at, (SELECT MAX(created_at) FROM user_activity_logs l WHERE l.user_id = u.id AND l.event_type = 'login') AS last_login, (SELECT COUNT(*) FROM video_progress vp WHERE vp.user_id = u.id AND vp.completed = 1) AS watched_count FROM users u WHERE u.is_admin = 0 ORDER BY u.created_at DESC"
     )
     .all();
 
@@ -2938,7 +3414,7 @@ app.get("/admin/export/payments.csv", requireAdmin, (req, res) => {
 
   res.setHeader("Content-Type", "text/csv");
   res.setHeader("Content-Disposition", "attachment; filename=payments-export.csv");
-  res.send(`${header}\n${body}`);
+  res.send(`\uFEFF${header}\n${body}`);
 });
 
 app.post("/admin/modules", requireAdmin, (req, res) => {
@@ -3042,7 +3518,14 @@ app.post("/admin/modules/:id/delete", requireAdmin, (req, res) => {
     return res.status(400).send("Module has lessons. Reassign or delete those videos first.");
   }
 
-  db.prepare("DELETE FROM modules WHERE id = ?").run(moduleId);
+  const tx = db.transaction(() => {
+    db.prepare("DELETE FROM user_module_access WHERE module_id = ?").run(moduleId);
+    db.prepare("UPDATE payment_requests SET module_id = NULL WHERE module_id = ?").run(moduleId);
+    db.prepare("DELETE FROM modules WHERE id = ?").run(moduleId);
+  });
+  tx();
+
+  logAuditAction(req.session.user.id, "module_deleted", "modules", moduleId, {}, {}, `Deleted module #${moduleId}`);
   res.redirect("/admin");
 });
 
@@ -3097,10 +3580,11 @@ app.post("/admin/payments/:id/approve", requireAdmin, (req, res) => {
   tx();
 
   // Log audit action after transaction
+  const studentEmail = student ? student.email : "unknown";
   const newValues = {
     status: "approved",
     module_id: payment.module_id,
-    has_paid_access: payment.module_id ? student.has_paid_access : 1
+    has_paid_access: payment.module_id ? (student ? student.has_paid_access : 0) : 1
   };
   logAuditAction(
     req.session.user.id,
@@ -3109,7 +3593,7 @@ app.post("/admin/payments/:id/approve", requireAdmin, (req, res) => {
     paymentId,
     { status: payment.status, module_id: payment.module_id },
     newValues,
-    `Payment approved for ${student.email} (${payment.module_id ? "module" : "full course"}, Amount: ${payment.amount})`
+    `Payment approved for ${studentEmail} (${payment.module_id ? "module" : "full course"}, Amount: ${payment.amount})`
   );
 
   if (student && !student.has_paid_access && !payment.module_id) {
@@ -3181,6 +3665,10 @@ app.post("/admin/payments/:id/reject", requireAdmin, (req, res) => {
     return res.status(404).send("Payment request not found");
   }
 
+  if (payment.status !== "pending") {
+    return res.redirect("/admin");
+  }
+
   const oldStatus = payment.status;
   db.prepare(
     "UPDATE payment_requests SET status = 'rejected', admin_note = ?, reviewed_at = CURRENT_TIMESTAMP WHERE id = ?"
@@ -3188,6 +3676,7 @@ app.post("/admin/payments/:id/reject", requireAdmin, (req, res) => {
 
   // Log audit action
   const student = db.prepare("SELECT email FROM users WHERE id = ?").get(payment.user_id);
+  const studentEmail = student ? student.email : "unknown";
   logAuditAction(
     req.session.user.id,
     "payment_rejected",
@@ -3195,7 +3684,7 @@ app.post("/admin/payments/:id/reject", requireAdmin, (req, res) => {
     paymentId,
     { status: oldStatus },
     { status: "rejected" },
-    `Payment rejected for ${student.email} (Amount: ${payment.amount}, Note: ${adminNote})`
+    `Payment rejected for ${studentEmail} (Amount: ${payment.amount}, Note: ${adminNote})`
   );
 
   res.redirect("/admin");
@@ -3237,6 +3726,93 @@ app.post("/admin/users/:id/access", requireAdmin, (req, res) => {
   res.redirect("/admin");
 });
 
+app.post("/admin/users/:id/modules", requireAdmin, (req, res) => {
+  const userId = Number(req.params.id);
+  const moduleId = Number(req.body.module_id || 0);
+  const action = req.body.module_action === "revoke" ? "revoke" : "grant";
+
+  const student = db.prepare("SELECT id, email, is_admin FROM users WHERE id = ?").get(userId);
+  if (!student || student.is_admin) {
+    return res.status(404).send("Student not found");
+  }
+
+  const mod = db.prepare("SELECT id, title, access_type FROM modules WHERE id = ?").get(moduleId);
+  if (!mod || mod.access_type !== "paid") {
+    return res.status(400).send("Selected paid module is invalid.");
+  }
+
+  if (action === "grant") {
+    db.prepare(
+      "INSERT INTO user_module_access (user_id, module_id) VALUES (?, ?) ON CONFLICT(user_id, module_id) DO NOTHING"
+    ).run(userId, moduleId);
+    logAuditAction(
+      req.session.user.id,
+      "module_access_granted",
+      "user_module_access",
+      userId,
+      {},
+      { module_id: moduleId, module_title: mod.title },
+      `Granted module "${mod.title}" to ${student.email}`
+    );
+  } else {
+    db.prepare("DELETE FROM user_module_access WHERE user_id = ? AND module_id = ?").run(userId, moduleId);
+    logAuditAction(
+      req.session.user.id,
+      "module_access_revoked",
+      "user_module_access",
+      userId,
+      { module_id: moduleId, module_title: mod.title },
+      {},
+      `Revoked module "${mod.title}" from ${student.email}`
+    );
+  }
+
+  return res.redirect("/admin?message=module_access_updated");
+});
+
+app.post("/admin/users/:id/unlock", requireAdmin, (req, res) => {
+  const userId = Number(req.params.id);
+  const student = db.prepare("SELECT id, email, is_admin FROM users WHERE id = ?").get(userId);
+  if (!student || student.is_admin) {
+    return res.status(404).send("Student not found");
+  }
+
+  unlockAccount(userId);
+  db.prepare("DELETE FROM login_attempts WHERE email = ? AND success = 0").run(student.email);
+  logAuditAction(
+    req.session.user.id,
+    "account_unlocked",
+    "users",
+    userId,
+    { locked: true },
+    { locked: false },
+    `Unlocked account for ${student.email}`
+  );
+  return res.redirect("/admin?message=user_unlocked");
+});
+
+app.post("/admin/users/:id/reset-sessions", requireAdmin, (req, res) => {
+  const userId = Number(req.params.id);
+  const student = db.prepare("SELECT id, email, is_admin FROM users WHERE id = ?").get(userId);
+  if (!student || student.is_admin) {
+    return res.status(404).send("Student not found");
+  }
+
+  const info = db
+    .prepare("UPDATE active_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ? AND revoked_at IS NULL")
+    .run(userId);
+  logAuditAction(
+    req.session.user.id,
+    "sessions_reset",
+    "active_sessions",
+    userId,
+    {},
+    { revoked_count: info.changes || 0 },
+    `Revoked active sessions for ${student.email}`
+  );
+  return res.redirect("/admin?message=sessions_reset");
+});
+
 app.post("/admin/users/:id/delete", requireAdmin, (req, res) => {
   const userId = Number(req.params.id);
   if (userId === req.session.user.id) {
@@ -3248,11 +3824,17 @@ app.post("/admin/users/:id/delete", requireAdmin, (req, res) => {
     return res.status(404).send("User not found");
   }
 
+  const proofFiles = db
+    .prepare("SELECT screenshot_filename FROM payment_requests WHERE user_id = ? AND screenshot_filename IS NOT NULL AND screenshot_filename != ''")
+    .all(userId)
+    .map((r) => r.screenshot_filename);
+
   const tx = db.transaction(() => {
     db.prepare("DELETE FROM active_sessions WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM email_verification_tokens WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM email_otp_codes WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM password_reset_tokens WHERE user_id = ?").run(userId);
+    db.prepare("DELETE FROM password_history WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM video_progress WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM user_favorites WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM user_module_access WHERE user_id = ?").run(userId);
@@ -3260,11 +3842,16 @@ app.post("/admin/users/:id/delete", requireAdmin, (req, res) => {
     db.prepare("DELETE FROM user_activity_logs WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM help_requests WHERE user_id = ?").run(userId);
     db.prepare("UPDATE posts SET created_by = NULL WHERE created_by = ?").run(userId);
+    db.prepare("UPDATE audit_logs SET admin_user_id = NULL WHERE admin_user_id = ?").run(userId);
     db.prepare("DELETE FROM payment_requests WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM users WHERE id = ? AND is_admin = 0").run(userId);
   });
 
   tx();
+
+  proofFiles.forEach((fname) => {
+    safeUnlink(path.join(paymentProofDir, fname));
+  });
 
   logAuditAction(
     req.session.user.id,
@@ -3285,11 +3872,17 @@ app.get("/admin/videos/upload", requireAdmin, (req, res) => {
 
 app.post("/admin/videos/upload", requireAdmin, (req, res) => {
   upload.single("video")(req, res, (err) => {
-    if (err) {
+    const uploadedPath = req.file ? req.file.path : "";
+    const respondError = (msg) => {
+      safeUnlink(uploadedPath);
       if (isAjaxRequest(req)) {
-        return res.status(400).json({ error: err.message });
+        return res.status(400).json({ error: msg });
       }
-      return res.status(400).render("upload-video", { error: err.message, modules: getModules() });
+      return res.status(400).render("upload-video", { error: msg, modules: getModules() });
+    };
+
+    if (err) {
+      return respondError(err.message);
     }
 
     const title = (req.body.title || "").trim();
@@ -3309,39 +3902,28 @@ app.post("/admin/videos/upload", requireAdmin, (req, res) => {
     if (moduleId) {
       const module = db.prepare("SELECT id FROM modules WHERE id = ?").get(moduleId);
       if (!module) {
-        if (isAjaxRequest(req)) {
-          return res.status(400).json({ error: "Selected module does not exist." });
-        }
-        return res.status(400).render("upload-video", { error: "Selected module does not exist.", modules: getModules() });
+        return respondError("Selected module does not exist.");
       }
     }
 
     if (!title) {
-      if (isAjaxRequest(req)) {
-        return res.status(400).json({ error: "Video title is required." });
-      }
-      return res.status(400).render("upload-video", { error: "Video title is required.", modules: getModules() });
+      return respondError("Video title is required.");
     }
 
     if (sourceMode === "upload" && !req.file) {
-      if (isAjaxRequest(req)) {
-        return res.status(400).json({ error: "Please choose a video file for upload source." });
-      }
-      return res.status(400).render("upload-video", { error: "Please choose a video file for upload source.", modules: getModules() });
+      return respondError("Please choose a video file for upload source.");
     }
 
     if (sourceMode === "youtube" && !youtubeEmbedUrl) {
-      if (isAjaxRequest(req)) {
-        return res.status(400).json({ error: "Enter a valid YouTube video URL." });
-      }
-      return res.status(400).render("upload-video", { error: "Enter a valid YouTube video URL.", modules: getModules() });
+      return respondError("Enter a valid YouTube video URL.");
     }
 
     if (sourceMode === "external" && !externalUrl) {
-      if (isAjaxRequest(req)) {
-        return res.status(400).json({ error: "Enter a valid external video URL (http/https)." });
-      }
-      return res.status(400).render("upload-video", { error: "Enter a valid external video URL (http/https).", modules: getModules() });
+      return respondError("Enter a valid public external video URL (http/https).");
+    }
+
+    if (sourceMode !== "upload" && uploadedPath) {
+      safeUnlink(uploadedPath);
     }
 
     db.prepare(
@@ -3553,11 +4135,15 @@ app.post("/admin/videos/:id/delete", requireAdmin, (req, res) => {
     return res.status(404).send("Video not found");
   }
 
-  db.prepare("DELETE FROM videos WHERE id = ?").run(videoId);
+  const tx = db.transaction(() => {
+    db.prepare("DELETE FROM video_progress WHERE video_id = ?").run(videoId);
+    db.prepare("DELETE FROM user_favorites WHERE video_id = ?").run(videoId);
+    db.prepare("DELETE FROM videos WHERE id = ?").run(videoId);
+  });
+  tx();
 
-  const filePath = path.join(uploadDir, video.filename);
-  if (fs.existsSync(filePath)) {
-    fs.unlinkSync(filePath);
+  if (video.filename && video.filename.trim()) {
+    safeUnlink(path.join(uploadDir, video.filename));
   }
 
   // Log audit action
@@ -3566,7 +4152,7 @@ app.post("/admin/videos/:id/delete", requireAdmin, (req, res) => {
     "video_deleted",
     "videos",
     videoId,
-    { title: video.title, filename: video.filename },
+    { title: video.title, filename: video.filename || "" },
     {},
     `Video deleted: "${video.title}"`
   );

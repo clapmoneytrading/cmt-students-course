@@ -142,10 +142,10 @@
           xhr.open("POST", form.action);
           xhr.setRequestHeader("X-Requested-With", "XMLHttpRequest");
 
-          const useYoutube = sourceType && sourceType.value === "youtube";
-          progressWrap.style.display = useYoutube ? "none" : "block";
+          const isLinked = sourceType && (sourceType.value === "youtube" || sourceType.value === "external");
+          progressWrap.style.display = isLinked ? "none" : "block";
           uploadBtn.disabled = true;
-          uploadBtn.textContent = useYoutube ? "Saving..." : "Uploading...";
+          uploadBtn.textContent = isLinked ? "Saving..." : "Uploading...";
 
           xhr.upload.addEventListener("progress", function (e) {
             if (!e.lengthComputable) {

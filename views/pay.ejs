@@ -17,6 +17,7 @@
         </div>
       </div>
       <div class="topbar-actions">
+        <a href="/profile" class="btn-link">My Profile</a>
         <a href="/dashboard" class="btn-link">Back to Dashboard</a>
       </div>
     </header>
@@ -26,10 +27,15 @@
         <h2>Scan and Pay from Phone</h2>
         <p class="muted">Use any UPI app or payment app on your phone to pay.</p>
 
-        <p class="price-line">
-          Target: <strong><%= payment.targetLabel %></strong><br />
-          Price: <strong><%= payment.coursePrice.toFixed(2) %></strong>
-        </p>
+        <div class="quote-box">
+          <p class="price-line" style="margin:0;">
+            Target: <strong id="quoteTarget"><%= payment.targetLabel %></strong><br />
+            Base Price: <strong id="quoteBase"><%= payment.coursePrice.toFixed(2) %></strong><br />
+            Discount: <strong id="quoteDiscount">0.00</strong><br />
+            Payable Amount: <strong id="quoteFinal"><%= payment.coursePrice.toFixed(2) %></strong>
+          </p>
+          <p id="quoteNotice" class="muted" style="margin:6px 0 0; display:none;"></p>
+        </div>
 
         <div class="qr-wrap">
           <img src="<%= payment.qrImage %>" alt="Payment QR" class="qr-image" />
@@ -37,9 +43,33 @@
 
         <ul class="pay-meta">
           <li>Receiver: <strong><%= payment.name %></strong></li>
-          <% if (payment.upiId) { %><li>UPI ID: <strong><%= payment.upiId %></strong></li><% } %>
+          <% if (payment.upiId) { %>
+            <li>
+              UPI ID: <strong id="upiIdText"><%= payment.upiId %></strong>
+              <button type="button" id="copyUpiBtn" class="chip-btn">Copy</button>
+              <span id="copyUpiMsg" class="muted"></span>
+            </li>
+          <% } %>
           <% if (payment.phone) { %><li>Phone: <strong><%= payment.phone %></strong></li><% } %>
         </ul>
+
+        <div class="upi-actions">
+          <% if (payment.upiDeepLink) { %>
+            <a id="upiDeepLinkBtn" href="<%= payment.upiDeepLink %>" class="btn-link">Open UPI App to Pay</a>
+          <% } else { %>
+            <a id="upiDeepLinkBtn" href="#" class="btn-link" style="display:none;">Open UPI App to Pay</a>
+          <% } %>
+          <% if (payment.supportWhatsapp) { %>
+            <a
+              href="https://wa.me/<%= payment.supportWhatsapp %>?text=<%= encodeURIComponent('Hi, I need help with payment for Clap Money Trading course.') %>"
+              target="_blank"
+              rel="noopener"
+              class="btn-link ghost"
+            >
+              WhatsApp Payment Help
+            </a>
+          <% } %>
+        </div>
 
         <p class="muted">
           After payment, submit amount, transaction reference, and screenshot proof.
@@ -61,8 +91,10 @@
 
         <form method="post" action="/pay" enctype="multipart/form-data" class="form-grid">
           <label>Select Paid Module (or Full Course)</label>
-          <select name="module_id">
-            <option value="">Full Course Access</option>
+          <select name="module_id" id="moduleSelect">
+            <option value="" <%= currentUser.has_paid_access ? 'disabled' : '' %> <%= !payment.targetModuleId ? 'selected' : '' %>>
+              Full Course Access<%= currentUser.has_paid_access ? ' (Already Unlocked)' : '' %>
+            </option>
             <% payment.availablePaidModules.forEach((module) => { %>
               <option
                 value="<%= module.id %>"
@@ -75,10 +107,14 @@
           </select>
 
           <label>Promo Code (optional)</label>
-          <input type="text" name="promo_code" placeholder="Example: CMT10" />
+          <div class="inline-input-btn">
+            <input type="text" name="promo_code" id="promoCodeInput" placeholder="Example: CMT10" />
+            <button type="button" id="applyPromoBtn">Apply Promo</button>
+          </div>
+          <p id="promoFeedback" class="muted" style="margin:0; display:none;"></p>
 
           <label>Amount Paid</label>
-          <input type="number" name="amount" step="0.01" min="1" required />
+          <input type="number" name="amount" id="amountInput" step="0.01" min="0.01" value="<%= payment.coursePrice > 0 ? payment.coursePrice.toFixed(2) : '' %>" required />
 
           <label>Transaction Reference (UTR/Txn ID)</label>
           <input type="text" name="transaction_ref" placeholder="Optional if screenshot is uploaded" />
@@ -134,5 +170,95 @@
         <% } %>
       </section>
     </main>
+
+    <script>
+      (function () {
+        const moduleSelect = document.getElementById("moduleSelect");
+        const promoInput = document.getElementById("promoCodeInput");
+        const applyPromoBtn = document.getElementById("applyPromoBtn");
+        const promoFeedback = document.getElementById("promoFeedback");
+        const amountInput = document.getElementById("amountInput");
+        const quoteTarget = document.getElementById("quoteTarget");
+        const quoteBase = document.getElementById("quoteBase");
+        const quoteDiscount = document.getElementById("quoteDiscount");
+        const quoteFinal = document.getElementById("quoteFinal");
+        const quoteNotice = document.getElementById("quoteNotice");
+        const upiDeepLinkBtn = document.getElementById("upiDeepLinkBtn");
+        const copyUpiBtn = document.getElementById("copyUpiBtn");
+        const upiIdText = document.getElementById("upiIdText");
+        const copyUpiMsg = document.getElementById("copyUpiMsg");
+
+        function refreshQuote() {
+          const moduleId = moduleSelect ? moduleSelect.value : "";
+          const promoCode = promoInput ? promoInput.value.trim() : "";
+          const qs = new URLSearchParams();
+          if (moduleId) qs.set("module_id", moduleId);
+          if (promoCode) qs.set("promo_code", promoCode);
+
+          fetch("/api/pay/quote?" + qs.toString(), { headers: { "X-Requested-With": "XMLHttpRequest" } })
+            .then(function (r) { return r.json(); })
+            .then(function (q) {
+              if (!q || q.error) return;
+              if (quoteTarget) quoteTarget.textContent = q.targetLabel;
+              if (quoteBase) quoteBase.textContent = Number(q.basePrice || 0).toFixed(2);
+              if (quoteDiscount) quoteDiscount.textContent = Number(q.discountAmount || 0).toFixed(2);
+              if (quoteFinal) quoteFinal.textContent = Number(q.finalAmount || 0).toFixed(2);
+
+              if (amountInput && Number(q.finalAmount) > 0) {
+                amountInput.value = Number(q.finalAmount).toFixed(2);
+              }
+
+              if (upiDeepLinkBtn) {
+                if (q.upiDeepLink) {
+                  upiDeepLinkBtn.href = q.upiDeepLink;
+                  upiDeepLinkBtn.style.display = "inline-block";
+                } else {
+                  upiDeepLinkBtn.style.display = "none";
+                }
+              }
+
+              if (quoteNotice) {
+                if (q.alreadyUnlocked) {
+                  quoteNotice.textContent = "This access is already unlocked on your account.";
+                  quoteNotice.style.display = "block";
+                } else {
+                  quoteNotice.style.display = "none";
+                }
+              }
+
+              if (promoFeedback) {
+                if (q.promoMessage) {
+                  promoFeedback.textContent = q.promoMessage;
+                  promoFeedback.style.display = "block";
+                  promoFeedback.style.color = q.promoValid ? "#165e33" : "#8a1d2b";
+                } else {
+                  promoFeedback.style.display = "none";
+                }
+              }
+            })
+            .catch(function () {});
+        }
+
+        if (moduleSelect) {
+          moduleSelect.addEventListener("change", refreshQuote);
+        }
+        if (applyPromoBtn) {
+          applyPromoBtn.addEventListener("click", refreshQuote);
+        }
+        if (copyUpiBtn && upiIdText) {
+          copyUpiBtn.addEventListener("click", function () {
+            const text = upiIdText.textContent.trim();
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(text).then(function () {
+                if (copyUpiMsg) copyUpiMsg.textContent = "Copied!";
+                setTimeout(function () {
+                  if (copyUpiMsg) copyUpiMsg.textContent = "";
+                }, 2000);
+              });
+            }
+          });
+        }
+      })();
+    </script>
   </body>
 </html>

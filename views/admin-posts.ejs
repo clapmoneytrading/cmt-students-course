@@ -31,7 +31,7 @@
       <section class="card">
         <h2>Create Announcement</h2>
         <% if (error) { %>
-          <p class="error"><%= error %></p>
+          <div class="alert"><%= error %></div>
         <% } %>
         <form method="post" action="/admin/posts" class="form-grid module-form">
           <label>Title</label>

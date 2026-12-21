@@ -31,7 +31,22 @@
     <main class="container admin-grid">
       <% if (message === 'backup_imported') { %>
         <section class="card">
-          <div class="success">Database backup imported successfully.</div>
+          <div class="alert success">Database backup imported successfully.</div>
+        </section>
+      <% } %>
+      <% if (message === 'module_access_updated') { %>
+        <section class="card">
+          <div class="alert success">Student module access updated.</div>
+        </section>
+      <% } %>
+      <% if (message === 'user_unlocked') { %>
+        <section class="card">
+          <div class="alert success">Student account unlocked.</div>
+        </section>
+      <% } %>
+      <% if (message === 'sessions_reset') { %>
+        <section class="card">
+          <div class="alert success">Active sessions cleared for student.</div>
         </section>
       <% } %>
       <% if (warning) { %>
@@ -46,7 +61,7 @@
         <div class="topbar-actions section-actions">
           <a href="/admin/backup/export" class="btn-link backup-export-btn">Export Full Backup (ZIP)</a>
         </div>
-        <form method="post" action="/admin/backup/import" enctype="multipart/form-data" class="form-grid module-form">
+        <form method="post" action="/admin/backup/import" enctype="multipart/form-data" class="form-grid module-form" onsubmit="return confirm('Importing a backup will replace current data (a rollback snapshot is created automatically). Continue?');">
           <label>Import Backup File (.zip / .sqlite / .db)</label>
           <input type="file" name="backup_file" accept=".zip,.sqlite,.db,application/zip,application/x-sqlite3" required />
           <button type="submit">Import Backup</button>
@@ -65,6 +80,10 @@
         <article class="stat-card">
           <h3>Free Students</h3>
           <p><%= summary.free_students %></p>
+        </article>
+        <article class="stat-card">
+          <h3>Locked Students</h3>
+          <p><%= summary.locked_students || 0 %></p>
         </article>
         <article class="stat-card">
           <h3>Pending Payments</h3>
@@ -147,7 +166,7 @@
                     <td><%= module.sort_order %></td>
                     <td>
                       <a href="/admin/modules/<%= module.id %>/edit" class="btn-link">Edit</a>
-                      <form method="post" action="/admin/modules/<%= module.id %>/delete" class="inline-form">
+                      <form method="post" action="/admin/modules/<%= module.id %>/delete" class="inline-form" onsubmit="return confirm('Delete this module?');">
                         <button type="submit" class="danger">Delete</button>
                       </form>
                     </td>
@@ -164,15 +183,24 @@
         <div class="topbar-actions section-actions">
           <a href="/admin/export/students.csv" class="btn-link">Export Students (Excel CSV)</a>
         </div>
+        <div class="student-filter-bar">
+          <input type="text" id="studentSearchInput" placeholder="Search by name, email, or phone..." />
+          <select id="studentStatusFilter">
+            <option value="all">All Accounts</option>
+            <option value="paid">Paid Students</option>
+            <option value="free">Free Students</option>
+            <option value="locked">Locked Accounts</option>
+          </select>
+        </div>
         <form id="bulkAccessForm" method="post" action="/admin/users/bulk-access" class="bulk-form">
         </form>
-        <div class="bulk-actions">
+        <div class="bulk-actions" style="margin-bottom: 10px;">
           <button type="button" id="selectAllStudents">Select All</button>
           <button type="submit" form="bulkAccessForm" name="action" value="grant">Grant Paid Access (Selected)</button>
           <button type="submit" form="bulkAccessForm" name="action" value="revoke" class="danger">Revoke Paid Access (Selected)</button>
         </div>
         <div class="table-wrap">
-          <table>
+          <table id="studentsTable">
             <thead>
               <tr>
                 <th>Select</th>
@@ -180,37 +208,97 @@
                 <th>Email</th>
                 <th>Phone</th>
                 <th>Last Login</th>
-                <th>Videos Watched</th>
-                <th>Paid Access</th>
+                <th>Watched</th>
+                <th>Access &amp; Modules</th>
                 <th>Actions</th>
               </tr>
             </thead>
             <tbody>
-              <% users.forEach((user) => { %>
-                <tr>
+              <% users.forEach((user) => {
+                   const unlocked = user.unlocked_modules || [];
+                   const unlockedIds = new Set(unlocked.map((m) => m.id));
+                   const grantableModules = (typeof paidModules !== 'undefined' ? paidModules : []).filter((m) => !unlockedIds.has(m.id));
+              %>
+                <tr
+                  class="student-row"
+                  data-search="<%= (user.name + ' ' + user.email + ' ' + (user.phone || '')).toLowerCase() %>"
+                  data-plan="<%= user.has_paid_access ? 'paid' : 'free' %>"
+                  data-locked="<%= user.is_locked ? '1' : '0' %>"
+                >
                   <td>
                     <% if (!user.is_admin) { %>
                       <input type="checkbox" class="bulk-student" name="user_ids" value="<%= user.id %>" form="bulkAccessForm" />
                     <% } %>
                   </td>
-                  <td><%= user.name %> <%= user.is_admin ? '(Admin)' : '' %></td>
+                  <td>
+                    <%= user.name %> <%= user.is_admin ? '(Admin)' : '' %>
+                    <% if (user.is_locked) { %>
+                      <br /><span class="pill pill-danger">LOCKED</span>
+                    <% } %>
+                    <% if (!user.is_admin && user.active_session_count > 0) { %>
+                      <br /><span class="muted" style="font-size: 12px;"><%= user.active_session_count %> active session<%= user.active_session_count > 1 ? 's' : '' %></span>
+                    <% } %>
+                  </td>
                   <td><%= user.email %></td>
                   <td><%= user.phone || '-' %></td>
                   <td><%= user.last_login || '-' %></td>
                   <td><%= user.watched_count || 0 %></td>
-                  <td><%= user.has_paid_access ? 'Yes' : 'No' %></td>
+                  <td>
+                    <span class="pill <%= user.has_paid_access ? 'pill-free' : 'pill-paid' %>">
+                      <%= user.has_paid_access ? 'FULL PAID' : 'FREE' %>
+                    </span>
+                    <% if (unlocked.length) { %>
+                      <div class="module-chips">
+                        <% unlocked.forEach((m) => { %>
+                          <form method="post" action="/admin/users/<%= user.id %>/modules" class="inline-form" style="margin:0;">
+                            <input type="hidden" name="module_id" value="<%= m.id %>" />
+                            <input type="hidden" name="module_action" value="revoke" />
+                            <span class="module-chip">
+                              <%= m.title %>
+                              <button type="submit" class="chip-x" title="Revoke module">&times;</button>
+                            </span>
+                          </form>
+                        <% }) %>
+                      </div>
+                    <% } %>
+                  </td>
                   <td>
                     <% if (!user.is_admin) { %>
-                      <form method="post" action="/admin/users/<%= user.id %>/access" class="inline-form">
-                        <label class="inline-checkbox">
-                          <input type="checkbox" name="has_paid_access" <%= user.has_paid_access ? 'checked' : '' %> />
-                          Paid
-                        </label>
-                        <button type="submit">Save</button>
-                      </form>
-                      <form method="post" action="/admin/users/<%= user.id %>/delete" class="inline-form">
-                        <button type="submit" class="danger">Delete User</button>
-                      </form>
+                      <div class="action-stack">
+                        <form method="post" action="/admin/users/<%= user.id %>/access" class="inline-form">
+                          <label class="inline-checkbox">
+                            <input type="checkbox" name="has_paid_access" <%= user.has_paid_access ? 'checked' : '' %> />
+                            Paid
+                          </label>
+                          <button type="submit">Save</button>
+                        </form>
+                        <% if (grantableModules.length) { %>
+                          <form method="post" action="/admin/users/<%= user.id %>/modules" class="inline-form">
+                            <input type="hidden" name="module_action" value="grant" />
+                            <select name="module_id" class="compact-select" required>
+                              <% grantableModules.forEach((m) => { %>
+                                <option value="<%= m.id %>"><%= m.title %></option>
+                              <% }) %>
+                            </select>
+                            <button type="submit">Grant</button>
+                          </form>
+                        <% } %>
+                        <div class="inline-actions-row">
+                          <% if (user.is_locked) { %>
+                            <form method="post" action="/admin/users/<%= user.id %>/unlock" class="inline-form">
+                              <button type="submit">Unlock</button>
+                            </form>
+                          <% } %>
+                          <% if (user.active_session_count > 0) { %>
+                            <form method="post" action="/admin/users/<%= user.id %>/reset-sessions" class="inline-form">
+                              <button type="submit">Reset Sessions</button>
+                            </form>
+                          <% } %>
+                          <form method="post" action="/admin/users/<%= user.id %>/delete" class="inline-form" onsubmit="return confirm('Delete student <%= user.email %> and all their data?');">
+                            <button type="submit" class="danger">Delete User</button>
+                          </form>
+                        </div>
+                      </div>
                     <% } else { %>
                       <span class="muted">Protected account</span>
                     <% } %>
@@ -251,8 +339,9 @@
                     <td><span class="muted"><%= video.topic || '-' %></span></td>
                     <td><%= (video.level || 'beginner').toUpperCase() %></td>
                     <td>
-                      <span class="pill <%= video.source_type === 'youtube' ? 'pill-paid' : 'pill-free' %>">
-                        <%= (video.source_type || 'upload').toUpperCase() %>
+                      <% const displaySource = video.source_type === 'youtube' ? 'YOUTUBE' : ((video.external_url || '').trim() ? 'EXTERNAL' : 'UPLOAD'); %>
+                      <span class="pill <%= displaySource === 'UPLOAD' ? 'pill-free' : 'pill-paid' %>">
+                        <%= displaySource %>
                       </span>
                     </td>
                     <td><span class="muted"><%= video.description || '-' %></span></td>
@@ -263,7 +352,7 @@
                     </td>
                     <td>
                       <a href="/admin/videos/<%= video.id %>/edit" class="btn-link">Edit</a>
-                      <form method="post" action="/admin/videos/<%= video.id %>/delete" class="inline-form">
+                      <form method="post" action="/admin/videos/<%= video.id %>/delete" class="inline-form" onsubmit="return confirm('Delete this video lesson?');">
                         <button type="submit" class="danger">Delete</button>
                       </form>
                     </td>
@@ -484,24 +573,78 @@
           </div>
         <% } %>
       </section>
+
+      <section class="card">
+        <h2>Admin Audit Logs</h2>
+        <% if (typeof auditLogs === 'undefined' || !auditLogs.length) { %>
+          <p class="muted">No admin audit actions recorded yet.</p>
+        <% } else { %>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Admin</th>
+                  <th>Action</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                <% auditLogs.forEach((log) => { %>
+                  <tr>
+                    <td><%= log.created_at %></td>
+                    <td><%= log.admin_name || 'System' %><br /><span class="muted"><%= log.admin_email || '-' %></span></td>
+                    <td><strong><%= log.action %></strong></td>
+                    <td><%= log.description || '-' %></td>
+                  </tr>
+                <% }) %>
+              </tbody>
+            </table>
+          </div>
+        <% } %>
+      </section>
     </main>
 
     <script>
       (function () {
         const btn = document.getElementById("selectAllStudents");
         const checks = document.querySelectorAll(".bulk-student");
-        if (!btn || !checks.length) {
-          return;
+        const searchInput = document.getElementById("studentSearchInput");
+        const statusFilter = document.getElementById("studentStatusFilter");
+        const rows = document.querySelectorAll(".student-row");
+
+        function filterStudents() {
+          const q = (searchInput && searchInput.value ? searchInput.value : "").trim().toLowerCase();
+          const st = statusFilter ? statusFilter.value : "all";
+          rows.forEach(function (row) {
+            const hay = row.getAttribute("data-search") || "";
+            const plan = row.getAttribute("data-plan") || "free";
+            const locked = row.getAttribute("data-locked") === "1";
+            const passQ = !q || hay.indexOf(q) >= 0;
+            const passSt =
+              st === "all" ||
+              (st === "paid" && plan === "paid") ||
+              (st === "free" && plan === "free") ||
+              (st === "locked" && locked);
+            row.style.display = passQ && passSt ? "" : "none";
+          });
         }
 
-        let selected = false;
-        btn.addEventListener("click", function () {
-          selected = !selected;
-          checks.forEach(function (c) {
-            c.checked = selected;
+        if (searchInput) searchInput.addEventListener("input", filterStudents);
+        if (statusFilter) statusFilter.addEventListener("change", filterStudents);
+
+        if (btn && checks.length) {
+          let selected = false;
+          btn.addEventListener("click", function () {
+            selected = !selected;
+            checks.forEach(function (c) {
+              const row = c.closest("tr");
+              if (row && row.style.display === "none") return;
+              c.checked = selected;
+            });
+            btn.textContent = selected ? "Clear Selection" : "Select All";
           });
-          btn.textContent = selected ? "Clear Selection" : "Select All";
-        });
+        }
       })();
     </script>
   </body>

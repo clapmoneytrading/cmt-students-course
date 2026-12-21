@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>My Profile | CMT Students</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <img src="/logo.svg" alt="Clap Money Trading" class="brand-logo" />
+        <div>
+          <h1 class="brand-title">My Profile</h1>
+          <p class="brand-subtitle">Manage your account details and password</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <a href="/dashboard" class="btn-link">Dashboard</a>
+        <a href="/pay" class="btn-link">Upgrade / Pay</a>
+        <a href="/help" class="btn-link">Help</a>
+        <% if (currentUser.is_admin) { %>
+          <a href="/admin" class="btn-link">Admin Panel</a>
+        <% } %>
+        <form method="post" action="/logout">
+          <button type="submit" class="danger">Logout</button>
+        </form>
+      </div>
+    </header>
+
+    <main class="container stack-gap">
+      <% if (success) { %>
+        <div class="alert success"><%= success %></div>
+      <% } %>
+
+      <section class="card">
+        <h2>Access Summary</h2>
+        <div class="stat-grid">
+          <article class="stat-card">
+            <h3>Access Tier</h3>
+            <p style="font-size: 1.15rem;"><%= profile.has_paid_access ? "Full Paid" : "Free" %></p>
+          </article>
+          <article class="stat-card">
+            <h3>Unlocked Paid Modules</h3>
+            <p style="font-size: 1.15rem;"><%= unlockedPaidModules.length %></p>
+          </article>
+          <article class="stat-card">
+            <h3>Active Sessions</h3>
+            <p style="font-size: 1.15rem;"><%= activeSessionCount %> / <%= maxActiveSessions %></p>
+          </article>
+          <article class="stat-card">
+            <h3>Joined</h3>
+            <p style="font-size: 0.95rem;"><%= profile.created_at %></p>
+          </article>
+        </div>
+        <% if (unlockedPaidModules.length) { %>
+          <div class="badge-row" style="margin-top: 12px;">
+            <% unlockedPaidModules.forEach((m) => { %>
+              <span class="badge-pill"><%= m.title %></span>
+            <% }) %>
+          </div>
+        <% } %>
+        <% if (!profile.has_paid_access) { %>
+          <div style="margin-top: 12px;">
+            <a href="/pay" class="btn-link">Upgrade to Full Course</a>
+          </div>
+        <% } %>
+      </section>
+
+      <section class="card">
+        <h2>Profile Details</h2>
+        <% if (error) { %>
+          <div class="alert"><%= error %></div>
+        <% } %>
+        <form method="post" action="/profile" class="form-grid">
+          <label>Email (cannot be changed)</label>
+          <input type="email" value="<%= profile.email %>" disabled />
+
+          <label>Full Name</label>
+          <input type="text" name="name" value="<%= profile.name %>" required />
+
+          <label>Phone / WhatsApp Number</label>
+          <input type="tel" name="phone" value="<%= profile.phone || '' %>" placeholder="+919999999999" />
+
+          <button type="submit">Save Profile</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <h2>Change Password</h2>
+        <p class="muted">Changing your password will sign out all other active devices.</p>
+        <% if (passwordError) { %>
+          <div class="alert"><%= passwordError %></div>
+        <% } %>
+        <form method="post" action="/profile/password" class="form-grid">
+          <label>Current Password</label>
+          <div class="password-field">
+            <input type="password" name="current_password" id="currentPwd" required />
+            <button type="button" class="toggle-pwd-btn" data-toggle-pwd="currentPwd">Show</button>
+          </div>
+
+          <label>New Password</label>
+          <div class="password-field">
+            <input type="password" name="new_password" id="newPwd" minlength="8" required />
+            <button type="button" class="toggle-pwd-btn" data-toggle-pwd="newPwd">Show</button>
+          </div>
+          <p class="muted helper">Min 8 characters with uppercase, lowercase, number, and special character.</p>
+
+          <label>Confirm New Password</label>
+          <div class="password-field">
+            <input type="password" name="confirm_password" id="confirmPwd" minlength="8" required />
+            <button type="button" class="toggle-pwd-btn" data-toggle-pwd="confirmPwd">Show</button>
+          </div>
+
+          <button type="submit">Update Password</button>
+        </form>
+      </section>
+    </main>
+
+    <script>
+      document.querySelectorAll("[data-toggle-pwd]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          const input = document.getElementById(btn.getAttribute("data-toggle-pwd"));
+          if (!input) return;
+          const isPwd = input.type === "password";
+          input.type = isPwd ? "text" : "password";
+          btn.textContent = isPwd ? "Hide" : "Show";
+        });
+      });
+    </script>
+  </body>
+</html>

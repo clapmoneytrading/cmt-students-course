@@ -1,4 +1,4 @@
-const Database = require("better-sqlite3");
+const Database = require("../db-compat");
 
 const db = new Database("database.sqlite");
 db.pragma("foreign_keys = ON");
